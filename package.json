@@ -1,0 +1,58 @@
+{
+  "name": "better-auth-dynamodb-adapter",
+  "version": "1.0.0",
+  "description": "Production-ready Amazon DynamoDB adapter for Better Auth",
+  "main": "./dist/index.js",
+  "scripts": {
+    "build": "tsc",
+    "test": "vitest run"
+  },
+  "keywords": [
+    "better-auth",
+    "dynamodb",
+    "aws",
+    "adapter",
+    "auth"
+  ],
+  "license": "MIT",
+  "devDependencies": {
+    "@better-auth/test-utils": "^1.7.30",
+    "@aws-sdk/client-dynamodb": "^3.1189.0",
+    "@aws-sdk/lib-dynamodb": "^3.1189.0",
+    "@types/node": "^26.6.12",
+    "better-auth": "^1.7.30",
+    "dynalite": "^4.0.0",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.2"
+  },
+  "type": "module",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "src",
+    "README.md",
+    "LICENSE"
+  ],
+  "peerDependencies": {
+    "better-auth": ">=1.7.0",
+    "@aws-sdk/client-dynamodb": "^3.0.0",
+    "@aws-sdk/lib-dynamodb": "^3.0.0"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/sskyh0208/better-auth-dynamodb-adapter.git"
+  },
+  "homepage": "https://github.com/sskyh0208/better-auth-dynamodb-adapter#readme",
+  "bugs": {
+    "url": "https://github.com/sskyh0208/better-auth-dynamodb-adapter/issues"
+  }
+}
