@@ -1,6 +1,7 @@
 import { createAdapterFactory, } from "better-auth/adapters";
-import { DirectStore, TransactionStore, mapLimit, toDocumentClient, } from "./store.js";
-import { EXPIRES_FIELD, generateCloudFormation, resolveTableName, } from "./schema.js";
+import { DirectStore, TransactionStore, mapLimit, toDocumentClient, VERSION_ATTR, } from "./store.js";
+export { UniqueConstraintError } from "./store.js";
+import { DEFAULT_COMPOSITE_UNIQUES, EXPIRES_FIELD, UNIQUE_MODEL, generateCloudFormation, resolveTableName, } from "./schema.js";
 import { sortRows } from "./where.js";
 export { createTables, generateCloudFormation, getTableDefinitions } from "./schema.js";
 const MAX_ATOMIC_ATTEMPTS = 8;
@@ -20,6 +21,8 @@ export const dynamodbAdapter = (config) => {
         concurrency: config.concurrency ?? 8,
         onScan,
         ttlAttribute,
+        uniqueTable: config.uniqueConstraints === false ? undefined : resolveTableName(UNIQUE_MODEL, config),
+        uniques: new Map(),
         decorate: (table, item) => {
             if (!ttlAttribute)
                 return item;
@@ -66,6 +69,21 @@ export const dynamodbAdapter = (config) => {
                     expiryColumns.set(tableOf(getModelName(modelKey)), getFieldName({ model: modelKey, field: EXPIRES_FIELD }));
                 }
             }
+            // register unique constraints: single unique fields + composite ones
+            const composites = config.compositeUniques ?? DEFAULT_COMPOSITE_UNIQUES;
+            for (const modelKey of Object.keys(schema)) {
+                const fields = schema[modelKey].fields;
+                const col = (f) => getFieldName({ model: modelKey, field: f });
+                const groups = [];
+                for (const [f, def] of Object.entries(fields))
+                    if (def.unique)
+                        groups.push([col(f)]);
+                for (const g of composites[modelKey] ?? []) {
+                    if (g.every((f) => f in fields))
+                        groups.push(g.map(col));
+                }
+                ctx.uniques.set(tableOf(getModelName(modelKey)), groups);
+            }
             if (options.advanced?.database?.generateId === "serial") {
                 throw new Error('[better-auth-dynamodb] generateId: "serial" is not supported by DynamoDB. Use the default ids or "uuid".');
             }
@@ -88,7 +106,7 @@ export const dynamodbAdapter = (config) => {
                         const found = await mapLimit(chunks, ctx.concurrency, (chunk) => store.find(tableOf(joinModel), [
                             { field: to, operator: "in", value: chunk, connector: "AND", mode: "sensitive" },
                         ]));
-                        for (const r of found.flat().map((x) => fill(joinModel, { ...x }))) {
+                        for (const r of found.flat().map((x) => clean({ ...x }))) {
                             const k = r[to];
                             if (!grouped.has(k))
                                 grouped.set(k, []);
@@ -103,11 +121,12 @@ export const dynamodbAdapter = (config) => {
                 return rows;
             };
             /** Strip internal attributes before handing rows to Better Auth. */
-            const fill = (_model, row) => {
+            const clean = (row) => {
                 if (!row)
                     return row;
                 if (ttlAttribute)
                     delete row[ttlAttribute];
+                delete row[VERSION_ATTR];
                 return row;
             };
             /** Keep only the selected columns (joined objects are kept). */
@@ -117,7 +136,8 @@ export const dynamodbAdapter = (config) => {
                 const joinKeys = new Set(Object.keys(join ?? {}));
                 return rows.map((r) => Object.fromEntries(Object.entries(r).filter(([k]) => joinKeys.has(k) || select.includes(getDefaultFieldName({ model: modelKey, field: k })))));
             };
-            const findRows = async (model, where) => (await store.find(tableOf(model), where)).map((r) => fill(model, { ...r }));
+            /** Raw rows (internal attributes included: they carry the row version). */
+            const findRows = async (model, where) => (await store.find(tableOf(model), where)).map((r) => ({ ...r }));
             /** Shared retry loop for the snapshot-guarded atomic operations. */
             const atomic = async (model, where, op) => {
                 const guard = where.map((w) => w.field);
@@ -127,19 +147,19 @@ export const dynamodbAdapter = (config) => {
                         return null;
                     const r = await op(row, guard);
                     if (r !== "conflict")
-                        return r === null ? null : fill(model, r);
+                        return r === null ? null : clean({ ...r });
                 }
                 throw new Error(`[better-auth-dynamodb] Too much contention on "${tableOf(model)}"; atomic operation gave up.`);
             };
             return {
                 create: async ({ model, data }) => {
-                    return (await store.create(tableOf(model), data));
+                    return clean({ ...(await store.create(tableOf(model), data)) });
                 },
                 findOne: async ({ model, modelKey = model, where, select, join }) => {
                     const [row] = await findRows(model, where);
                     if (!row)
                         return null;
-                    const joined = await withJoins([{ ...row }], join);
+                    const joined = await withJoins([clean({ ...row })], join);
                     return project(joined, modelKey, select, join)[0];
                 },
                 findMany: async ({ model, modelKey = model, where, limit, offset, sortBy, select, join }) => {
@@ -148,7 +168,7 @@ export const dynamodbAdapter = (config) => {
                         rows = rows.slice(offset);
                     if (limit !== undefined)
                         rows = rows.slice(0, limit);
-                    const joined = await withJoins(rows.map((r) => ({ ...r })), join);
+                    const joined = await withJoins(rows.map((r) => clean({ ...r })), join);
                     return project(joined, modelKey, select, join);
                 },
                 count: async ({ model, where }) => {
@@ -158,7 +178,8 @@ export const dynamodbAdapter = (config) => {
                     const [row] = await findRows(model, where);
                     if (!row)
                         return null;
-                    return fill(model, await store.patch(tableOf(model), row, update));
+                    const r = await store.patch(tableOf(model), row, update);
+                    return clean(r ? { ...r } : r);
                 },
                 updateMany: async ({ model, where, update }) => {
                     const rows = await findRows(model, where);

@@ -30,7 +30,23 @@ export interface StoreContext {
     decorate: (table: string, item: Row) => Row;
     /** Name of the derived TTL attribute, if TTL is enabled. */
     ttlAttribute?: string;
+    /** Table holding unique-constraint reservations (undefined = disabled). */
+    uniqueTable?: string;
+    /** physical table -> groups of columns whose combined value must be unique */
+    uniques: Map<string, string[][]>;
 }
+/** Row version, bumped on every write; used for optimistic concurrency. */
+export declare const VERSION_ATTR = "_v";
+export declare class UniqueConstraintError extends Error {
+    readonly constraint: string;
+    constructor(constraint: string);
+}
+interface Marker {
+    key: string;
+    label: string;
+}
+/** Reservation keys a row holds, one per unique group whose values are all set. */
+export declare function markersOf(ctx: StoreContext, table: string, row: Row | null | undefined): Marker[];
 export declare const isConditionalFailure: (e: unknown) => any;
 export declare function mapLimit<T, R>(items: T[], limit: number, fn: (t: T) => Promise<R>): Promise<R[]>;
 /** Remove null / undefined attributes. */
@@ -74,8 +90,21 @@ export declare class DirectStore implements Store {
     private scan;
     count(table: string, where: Clause[] | undefined): Promise<number>;
     create(table: string, row: Row): Promise<Row>;
+    /**
+     * A reservation is stale when its owner row is gone or no longer holds that
+     * value (e.g. the row was deleted outside the adapter). Stale reservations
+     * are removed; a live one means the value really is taken.
+     */
+    resolveMarkerConflicts(reasons: (string | undefined)[], markers: Marker[]): Promise<void>;
     /** Build an UpdateExpression for SET / REMOVE / ADD-style increments. */
     private updateExpression;
+    private versionCondition;
+    /**
+     * Shared update path for patch / increment. Plain UpdateItem when no unique
+     * value changes; otherwise a transaction that also moves the reservations,
+     * guarded by the row version so the reservations match the row exactly.
+     */
+    private write;
     patch(table: string, row: Row, changes: Row): Promise<Row | null>;
     remove(table: string, rows: Row[]): Promise<number>;
     private guard;
@@ -86,6 +115,10 @@ export declare class DirectStore implements Store {
  * Buffers every write of a Better Auth transaction. Reads see the buffered
  * writes (read-your-writes). On success all writes are committed atomically
  * with TransactWriteItems; on failure nothing is written.
+ *
+ * Every row that existed before the transaction is committed with a version
+ * check, so the transaction aborts instead of overwriting a change another
+ * request made in the meantime (no lost updates).
  */
 export declare class TransactionStore implements Store {
     private base;
@@ -98,7 +131,6 @@ export declare class TransactionStore implements Store {
     private overlay;
     find(table: string, where: Clause[] | undefined): Promise<Row[]>;
     count(table: string, where: Clause[] | undefined): Promise<number>;
-    private existedBefore;
     create(table: string, row: Row): Promise<Row>;
     patch(table: string, row: Row, changes: Row): Promise<Row | null>;
     remove(table: string, rows: Row[]): Promise<number>;
@@ -106,6 +138,8 @@ export declare class TransactionStore implements Store {
     increment(table: string, row: Row, _guard: string[], increment: Record<string, number>, set: Row | undefined): Promise<Row | null>;
     private ops;
     private check;
-    commit(): Promise<void>;
+    private versionCondition;
+    commit(retry?: boolean): Promise<void>;
 }
 export declare function toDocumentClient(client: DynamoDBClient | DynamoDBDocumentClient): DynamoDBDocumentClient;
+export {};

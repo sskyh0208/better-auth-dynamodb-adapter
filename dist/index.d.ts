@@ -3,6 +3,7 @@ import type { DynamoDBDocumentClient } from "@aws-sdk/lib-dynamodb";
 import type { BetterAuthOptions } from "better-auth";
 import { type DBAdapterDebugLogOption } from "better-auth/adapters";
 import { type ScanNotice } from "./store.js";
+export { UniqueConstraintError } from "./store.js";
 import { type TableNamingOptions } from "./schema.js";
 export { createTables, generateCloudFormation, getTableDefinitions } from "./schema.js";
 export type { TableDefinition, TableNamingOptions } from "./schema.js";

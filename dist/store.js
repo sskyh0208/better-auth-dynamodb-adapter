@@ -5,6 +5,70 @@
 import { DescribeTableCommand, ResourceNotFoundException, } from "@aws-sdk/client-dynamodb";
 import { BatchGetCommand, BatchWriteCommand, DeleteCommand, DynamoDBDocumentClient, GetCommand, PutCommand, QueryCommand, ScanCommand, TransactWriteCommand, UpdateCommand, } from "@aws-sdk/lib-dynamodb";
 import { ExpressionBuilder, canPushDown, hasOr, isKeyValue, matches, } from "./where.js";
+/** Row version, bumped on every write; used for optimistic concurrency. */
+export const VERSION_ATTR = "_v";
+export class UniqueConstraintError extends Error {
+    constraint;
+    constructor(constraint) {
+        super(`[better-auth-dynamodb] Unique constraint violated: ${constraint} is already in use`);
+        this.constraint = constraint;
+        this.name = "UniqueConstraintError";
+    }
+}
+const cancellationReasons = (e) => e?.name === "TransactionCanceledException"
+    ? (e.CancellationReasons ?? []).map((r) => r?.Code)
+    : null;
+/** Reservation keys a row holds, one per unique group whose values are all set. */
+export function markersOf(ctx, table, row) {
+    if (!row || !ctx.uniqueTable)
+        return [];
+    const out = [];
+    for (const cols of ctx.uniques.get(table) ?? []) {
+        const vals = cols.map((c) => row[c]);
+        if (vals.some((v) => v === null || v === undefined))
+            continue;
+        out.push({ key: `${table}#${cols.join("+")}#${JSON.stringify(vals)}`, label: `${table}.${cols.join("+")}` });
+    }
+    return out;
+}
+/** TransactWrite items that move a row's reservations from `before` to `after`. */
+function markerOps(ctx, owner, before, after, ttl) {
+    const items = [];
+    const markers = [];
+    const beforeKeys = new Set(before.map((m) => m.key));
+    const afterKeys = new Set(after.map((m) => m.key));
+    for (const m of after) {
+        if (beforeKeys.has(m.key))
+            continue;
+        const item = { id: m.key, owner, constraint: m.label };
+        if (ctx.ttlAttribute && typeof ttl === "number")
+            item[ctx.ttlAttribute] = ttl + 30 * 86400;
+        items.push({
+            Put: {
+                TableName: ctx.uniqueTable,
+                Item: item,
+                ConditionExpression: "attribute_not_exists(#id)",
+                ExpressionAttributeNames: { "#id": "id" },
+            },
+        });
+        markers.push(m);
+    }
+    for (const m of before) {
+        if (afterKeys.has(m.key))
+            continue;
+        items.push({
+            Delete: {
+                TableName: ctx.uniqueTable,
+                Key: { id: m.key },
+                ConditionExpression: "attribute_not_exists(#id) OR #o = :o",
+                ExpressionAttributeNames: { "#id": "id", "#o": "owner" },
+                ExpressionAttributeValues: { ":o": owner },
+            },
+        });
+        markers.push(m);
+    }
+    return { items, markers };
+}
 export const isConditionalFailure = (e) => !!e &&
     typeof e === "object" &&
     (e.name === "ConditionalCheckFailedException" ||
@@ -264,28 +328,88 @@ export class DirectStore {
     }
     async create(table, row) {
         const meta = await this.meta(table);
-        const item = this.ctx.decorate(table, encode(row));
-        try {
-            await this.ctx.doc.send(new PutCommand({
-                TableName: table,
-                Item: item,
-                ConditionExpression: "attribute_not_exists(#pk)",
-                ExpressionAttributeNames: { "#pk": meta.pk },
-            }));
-        }
-        catch (e) {
-            if (isConditionalFailure(e)) {
-                throw new Error(`[better-auth-dynamodb] A row with ${meta.pk}="${String(row[meta.pk])}" already exists in "${table}"`);
+        const item = { ...this.ctx.decorate(table, encode(row)), [VERSION_ATTR]: 1 };
+        const duplicate = () => new Error(`[better-auth-dynamodb] A row with ${meta.pk}="${String(row[meta.pk])}" already exists in "${table}"`);
+        const put = {
+            TableName: table,
+            Item: item,
+            ConditionExpression: "attribute_not_exists(#pk)",
+            ExpressionAttributeNames: { "#pk": meta.pk },
+        };
+        const reservations = markersOf(this.ctx, table, row);
+        if (!reservations.length) {
+            try {
+                await this.ctx.doc.send(new PutCommand(put));
             }
-            throw e;
+            catch (e) {
+                if (isConditionalFailure(e))
+                    throw duplicate();
+                throw e;
+            }
+            return row;
         }
-        return row;
+        for (let attempt = 0; attempt < 3; attempt++) {
+            const ops = markerOps(this.ctx, row[meta.pk], [], reservations, item[this.ctx.ttlAttribute ?? ""]);
+            try {
+                await this.ctx.doc.send(new TransactWriteCommand({ TransactItems: [{ Put: put }, ...ops.items] }));
+                return row;
+            }
+            catch (e) {
+                const reasons = cancellationReasons(e);
+                if (!reasons)
+                    throw e;
+                if (reasons[0] === "ConditionalCheckFailed")
+                    throw duplicate();
+                await this.resolveMarkerConflicts(reasons.slice(1), ops.markers);
+            }
+        }
+        throw new Error(`[better-auth-dynamodb] Could not reserve unique values on "${table}" (contention)`);
+    }
+    /**
+     * A reservation is stale when its owner row is gone or no longer holds that
+     * value (e.g. the row was deleted outside the adapter). Stale reservations
+     * are removed; a live one means the value really is taken.
+     */
+    async resolveMarkerConflicts(reasons, markers) {
+        const failed = markers.filter((_, i) => reasons[i] === "ConditionalCheckFailed");
+        if (!failed.length)
+            throw new Error("[better-auth-dynamodb] Transaction was cancelled", { cause: reasons });
+        for (const m of failed) {
+            const res = await this.ctx.doc.send(new GetCommand({ TableName: this.ctx.uniqueTable, Key: { id: m.key }, ConsistentRead: true }));
+            const marker = res.Item;
+            if (!marker)
+                continue; // released meanwhile: retry
+            const table = m.key.slice(0, m.key.indexOf("#"));
+            const meta = await this.meta(table);
+            const owner = await this.ctx.doc.send(new GetCommand({ TableName: table, Key: { [meta.pk]: marker.owner }, ConsistentRead: true }));
+            const ownerRow = decode(owner.Item);
+            if (markersOf(this.ctx, table, ownerRow).some((x) => x.key === m.key)) {
+                throw new UniqueConstraintError(m.label);
+            }
+            try {
+                await this.ctx.doc.send(new DeleteCommand({
+                    TableName: this.ctx.uniqueTable,
+                    Key: { id: m.key },
+                    ConditionExpression: "#o = :o",
+                    ExpressionAttributeNames: { "#o": "owner" },
+                    ExpressionAttributeValues: { ":o": marker.owner },
+                }));
+            }
+            catch (e) {
+                if (!isConditionalFailure(e))
+                    throw e;
+            }
+        }
     }
     /** Build an UpdateExpression for SET / REMOVE / ADD-style increments. */
     updateExpression(b, meta, table, current, changes, increment) {
         const sets = [];
         const removes = [];
         const nextPreview = { ...current, ...changes };
+        {
+            const v = b.name(VERSION_ATTR);
+            sets.push(`${v} = if_not_exists(${v}, ${b.value(0)}) + ${b.value(1)}`);
+        }
         for (const [f, d] of Object.entries(increment ?? {})) {
             const n = b.name(f);
             sets.push(`${n} = if_not_exists(${n}, ${b.value(0)}) + ${b.value(d)}`);
@@ -316,55 +440,141 @@ export class DirectStore {
         }
         // keep the derived TTL attribute in sync
         const ttl = this.ctx.ttlAttribute;
+        let nextTtl;
         if (ttl) {
             const { [ttl]: _old, ...plain } = nextPreview;
-            const next = this.ctx.decorate(table, compact(plain))[ttl];
-            if (next !== current[ttl]) {
-                if (next === undefined)
+            nextTtl = this.ctx.decorate(table, compact(plain))[ttl];
+            if (nextTtl !== current[ttl]) {
+                if (nextTtl === undefined)
                     removes.push(b.name(ttl));
                 else
-                    sets.push(`${b.name(ttl)} = ${b.value(next)}`);
+                    sets.push(`${b.name(ttl)} = ${b.value(nextTtl)}`);
             }
         }
+        for (const [f, v] of Object.entries(nextPreview))
+            if (v === undefined)
+                delete nextPreview[f];
         const parts = [];
         if (sets.length)
             parts.push(`SET ${sets.join(", ")}`);
         if (removes.length)
             parts.push(`REMOVE ${[...new Set(removes)].join(", ")}`);
-        return parts.join(" ");
+        return { expr: parts.join(" "), next: nextPreview, ttl: nextTtl };
+    }
+    versionCondition(b, meta, row) {
+        const v = b.name(VERSION_ATTR);
+        return row[VERSION_ATTR] === undefined
+            ? `attribute_exists(${b.name(meta.pk)}) AND attribute_not_exists(${v})`
+            : `${v} = ${b.value(row[VERSION_ATTR])}`;
+    }
+    /**
+     * Shared update path for patch / increment. Plain UpdateItem when no unique
+     * value changes; otherwise a transaction that also moves the reservations,
+     * guarded by the row version so the reservations match the row exactly.
+     */
+    async write(table, row, changes, increment, guardFields) {
+        const meta = await this.meta(table);
+        let current = row;
+        for (let attempt = 0; attempt < 8; attempt++) {
+            const b = new ExpressionBuilder();
+            const { expr, next, ttl } = this.updateExpression(b, meta, table, current, changes, increment);
+            const cond = guardFields
+                ? this.guard(b, meta, current, guardFields)
+                : `attribute_exists(${b.name(meta.pk)})`;
+            const before = markersOf(this.ctx, table, current);
+            const after = markersOf(this.ctx, table, next);
+            const moved = before.map((m) => m.key).join("\u0000") !== after.map((m) => m.key).join("\u0000");
+            const key = { [meta.pk]: current[meta.pk] };
+            if (!moved) {
+                try {
+                    const r = await this.ctx.doc.send(new UpdateCommand({
+                        TableName: table,
+                        Key: key,
+                        UpdateExpression: expr,
+                        ConditionExpression: cond,
+                        ExpressionAttributeNames: b.attrNames,
+                        ExpressionAttributeValues: b.attrValues,
+                        ReturnValues: "ALL_NEW",
+                    }));
+                    return decode(r.Attributes);
+                }
+                catch (e) {
+                    if (isConditionalFailure(e))
+                        return guardFields ? "conflict" : null;
+                    throw e;
+                }
+            }
+            const ops = markerOps(this.ctx, current[meta.pk], before, after, ttl);
+            try {
+                await this.ctx.doc.send(new TransactWriteCommand({
+                    TransactItems: [
+                        {
+                            Update: {
+                                TableName: table,
+                                Key: key,
+                                UpdateExpression: expr,
+                                ConditionExpression: `${cond} AND ${this.versionCondition(b, meta, current)}`,
+                                ExpressionAttributeNames: b.attrNames,
+                                ExpressionAttributeValues: b.attrValues,
+                            },
+                        },
+                        ...ops.items,
+                    ],
+                }));
+                const r = await this.ctx.doc.send(new GetCommand({ TableName: table, Key: key, ConsistentRead: true }));
+                return decode(r.Item);
+            }
+            catch (e) {
+                const reasons = cancellationReasons(e);
+                if (!reasons)
+                    throw e;
+                if (reasons[0] === "ConditionalCheckFailed") {
+                    if (guardFields)
+                        return "conflict";
+                    const fresh = await this.ctx.doc.send(new GetCommand({ TableName: table, Key: key, ConsistentRead: true }));
+                    const freshRow = decode(fresh.Item);
+                    if (!freshRow)
+                        return null;
+                    current = freshRow; // the row changed since it was read: redo on the new version
+                    continue;
+                }
+                await this.resolveMarkerConflicts(reasons.slice(1), ops.markers);
+            }
+        }
+        throw new Error(`[better-auth-dynamodb] Too much contention updating "${table}"`);
     }
     async patch(table, row, changes) {
-        const meta = await this.meta(table);
-        const b = new ExpressionBuilder();
-        const expr = this.updateExpression(b, meta, table, row, changes);
-        const cond = `attribute_exists(${b.name(meta.pk)})`;
-        if (!expr) {
-            const r = await this.ctx.doc.send(new GetCommand({ TableName: table, Key: { [meta.pk]: row[meta.pk] }, ConsistentRead: true }));
-            return decode(r.Item);
-        }
-        try {
-            const r = await this.ctx.doc.send(new UpdateCommand({
-                TableName: table,
-                Key: { [meta.pk]: row[meta.pk] },
-                UpdateExpression: expr,
-                ConditionExpression: cond,
-                ExpressionAttributeNames: b.attrNames,
-                ExpressionAttributeValues: b.attrValues,
-                ReturnValues: "ALL_NEW",
-            }));
-            return decode(r.Attributes);
-        }
-        catch (e) {
-            if (isConditionalFailure(e))
-                return null;
-            throw e;
-        }
+        return (await this.write(table, row, changes, undefined, null));
     }
     async remove(table, rows) {
         if (!rows.length)
             return 0;
         const meta = await this.meta(table);
-        const ids = [...new Set(rows.map((r) => r[meta.pk]))];
+        const unique = new Map();
+        for (const r of rows)
+            unique.set(r[meta.pk], r);
+        if (this.ctx.uniqueTable && this.ctx.uniques.get(table)?.length) {
+            // delete each row together with its reservations
+            await mapLimit([...unique.values()], this.ctx.concurrency, async (r) => {
+                const key = { [meta.pk]: r[meta.pk] };
+                const ops = markerOps(this.ctx, r[meta.pk], markersOf(this.ctx, table, r), [], undefined);
+                try {
+                    await this.ctx.doc.send(new TransactWriteCommand({
+                        TransactItems: [{ Delete: { TableName: table, Key: key } }, ...ops.items],
+                    }));
+                }
+                catch (e) {
+                    if (!cancellationReasons(e))
+                        throw e;
+                    // A reservation belongs to someone else (our snapshot was stale):
+                    // delete the row alone; its own reservations become stale and are
+                    // reclaimed on the next conflicting write.
+                    await this.ctx.doc.send(new DeleteCommand({ TableName: table, Key: key }));
+                }
+            });
+            return unique.size;
+        }
+        const ids = [...unique.keys()];
         const chunks = [];
         for (let i = 0; i < ids.length; i += 25)
             chunks.push(ids.slice(i, i + 25));
@@ -393,15 +603,35 @@ export class DirectStore {
     async consume(table, row, guardFields) {
         const meta = await this.meta(table);
         const b = new ExpressionBuilder();
+        const del = {
+            TableName: table,
+            Key: { [meta.pk]: row[meta.pk] },
+            ConditionExpression: this.guard(b, meta, row, guardFields),
+            ExpressionAttributeNames: b.attrNames,
+            ExpressionAttributeValues: b.attrValues,
+        };
+        const reservations = markersOf(this.ctx, table, row);
+        if (reservations.length) {
+            // version guard: the reservations released must be exactly the row's
+            del.ConditionExpression += ` AND ${this.versionCondition(b, meta, row)}`;
+            del.ExpressionAttributeNames = b.attrNames;
+            del.ExpressionAttributeValues = b.attrValues;
+            const ops = markerOps(this.ctx, row[meta.pk], reservations, [], undefined);
+            try {
+                await this.ctx.doc.send(new TransactWriteCommand({ TransactItems: [{ Delete: del }, ...ops.items] }));
+                return row;
+            }
+            catch (e) {
+                const reasons = cancellationReasons(e);
+                if (!reasons)
+                    throw e;
+                if (reasons[0] === "ConditionalCheckFailed")
+                    return "conflict";
+                // reservation owned by another row: consume the row alone
+            }
+        }
         try {
-            const r = await this.ctx.doc.send(new DeleteCommand({
-                TableName: table,
-                Key: { [meta.pk]: row[meta.pk] },
-                ConditionExpression: this.guard(b, meta, row, guardFields),
-                ExpressionAttributeNames: b.attrNames,
-                ExpressionAttributeValues: b.attrValues,
-                ReturnValues: "ALL_OLD",
-            }));
+            const r = await this.ctx.doc.send(new DeleteCommand({ ...del, ReturnValues: "ALL_OLD" }));
             return decode(r.Attributes);
         }
         catch (e) {
@@ -411,34 +641,17 @@ export class DirectStore {
         }
     }
     async increment(table, row, guardFields, increment, set) {
-        const meta = await this.meta(table);
-        const b = new ExpressionBuilder();
-        const expr = this.updateExpression(b, meta, table, row, set ?? {}, increment);
-        if (!expr)
-            return row;
-        try {
-            const r = await this.ctx.doc.send(new UpdateCommand({
-                TableName: table,
-                Key: { [meta.pk]: row[meta.pk] },
-                UpdateExpression: expr,
-                ConditionExpression: this.guard(b, meta, row, guardFields),
-                ExpressionAttributeNames: b.attrNames,
-                ExpressionAttributeValues: b.attrValues,
-                ReturnValues: "ALL_NEW",
-            }));
-            return decode(r.Attributes);
-        }
-        catch (e) {
-            if (isConditionalFailure(e))
-                return "conflict";
-            throw e;
-        }
+        return this.write(table, row, set ?? {}, increment, guardFields);
     }
 }
 /**
  * Buffers every write of a Better Auth transaction. Reads see the buffered
  * writes (read-your-writes). On success all writes are committed atomically
  * with TransactWriteItems; on failure nothing is written.
+ *
+ * Every row that existed before the transaction is committed with a version
+ * check, so the transaction aborts instead of overwriting a change another
+ * request made in the meantime (no lost updates).
  */
 export class TransactionStore {
     base;
@@ -478,9 +691,6 @@ export class TransactionStore {
     async count(table, where) {
         return (await this.find(table, where)).length;
     }
-    existedBefore(k, fallback) {
-        return this.pending.get(k)?.existed ?? fallback;
-    }
     async create(table, row) {
         const meta = await this.meta(table);
         const k = this.key(table, row[meta.pk]);
@@ -488,14 +698,15 @@ export class TransactionStore {
         if (prev?.kind === "put") {
             throw new Error(`[better-auth-dynamodb] A row with ${meta.pk}="${row[meta.pk]}" already exists`);
         }
-        this.pending.set(k, { kind: "put", table, row: { ...row }, existed: prev?.existed ?? false });
+        this.pending.set(k, { kind: "put", table, row: { ...row }, before: prev?.before ?? null });
         this.check();
         return row;
     }
     async patch(table, row, changes) {
         const meta = await this.meta(table);
         const k = this.key(table, row[meta.pk]);
-        if (this.pending.get(k)?.kind === "delete")
+        const prev = this.pending.get(k);
+        if (prev?.kind === "delete")
             return null;
         for (const [f, v] of Object.entries(changes)) {
             if (f === meta.pk && v !== undefined && v !== row[meta.pk]) {
@@ -506,7 +717,7 @@ export class TransactionStore {
         for (const [f, v] of Object.entries(next))
             if (v === undefined)
                 delete next[f];
-        this.pending.set(k, { kind: "put", table, row: next, existed: this.existedBefore(k, true) });
+        this.pending.set(k, { kind: "put", table, row: next, before: prev ? prev.before : row });
         this.check();
         return next;
     }
@@ -515,9 +726,10 @@ export class TransactionStore {
         let n = 0;
         for (const r of rows) {
             const k = this.key(table, r[meta.pk]);
-            if (this.pending.get(k)?.kind === "delete")
+            const prev = this.pending.get(k);
+            if (prev?.kind === "delete")
                 continue;
-            this.pending.set(k, { kind: "delete", table, row: r, existed: this.existedBefore(k, true) });
+            this.pending.set(k, { kind: "delete", table, row: r, before: prev ? prev.before : r });
             n++;
         }
         this.check();
@@ -535,42 +747,120 @@ export class TransactionStore {
         return this.patch(table, row, changes);
     }
     ops() {
-        return [...this.pending.values()].filter((p) => !(p.kind === "delete" && !p.existed));
+        return [...this.pending.values()].filter((p) => !(p.kind === "delete" && !p.before));
     }
     check() {
         if (this.ops().length > this.maxItems) {
             throw new Error(`[better-auth-dynamodb] A transaction can write at most ${this.maxItems} items (DynamoDB TransactWriteItems limit).`);
         }
     }
-    async commit() {
+    versionCondition(meta, before) {
+        const names = { "#pk": meta.pk, "#v": VERSION_ATTR };
+        if (before[VERSION_ATTR] === undefined) {
+            return { ConditionExpression: "attribute_exists(#pk) AND attribute_not_exists(#v)", ExpressionAttributeNames: names };
+        }
+        return {
+            ConditionExpression: "#v = :v",
+            ExpressionAttributeNames: { "#v": VERSION_ATTR },
+            ExpressionAttributeValues: { ":v": before[VERSION_ATTR] },
+        };
+    }
+    async commit(retry = true) {
         const ops = this.ops();
         if (!ops.length)
             return;
         const items = [];
+        // reservations: key -> { put owner, delete owner, ttl }
+        const moves = new Map();
+        const move = (m, kind, owner, ttl) => {
+            const e = moves.get(m.key) ?? { marker: m };
+            e[kind] = owner;
+            if (kind === "put")
+                e.ttl = ttl;
+            moves.set(m.key, e);
+        };
         for (const p of ops) {
             const meta = await this.meta(p.table);
+            const id = p.row[meta.pk];
+            const before = markersOf(this.ctx, p.table, p.before);
             if (p.kind === "put") {
+                const item = this.ctx.decorate(p.table, encode(p.row));
+                item[VERSION_ATTR] = (p.before?.[VERSION_ATTR] ?? 0) + 1;
                 items.push({
                     Put: {
                         TableName: p.table,
-                        Item: this.ctx.decorate(p.table, encode(p.row)),
-                        ConditionExpression: p.existed ? "attribute_exists(#pk)" : "attribute_not_exists(#pk)",
-                        ExpressionAttributeNames: { "#pk": meta.pk },
+                        Item: item,
+                        ...(p.before
+                            ? this.versionCondition(meta, p.before)
+                            : {
+                                ConditionExpression: "attribute_not_exists(#pk)",
+                                ExpressionAttributeNames: { "#pk": meta.pk },
+                            }),
+                    },
+                });
+                const after = markersOf(this.ctx, p.table, p.row);
+                const afterKeys = new Set(after.map((m) => m.key));
+                const beforeKeys = new Set(before.map((m) => m.key));
+                for (const m of after)
+                    if (!beforeKeys.has(m.key))
+                        move(m, "put", id, item[this.ctx.ttlAttribute ?? ""]);
+                for (const m of before)
+                    if (!afterKeys.has(m.key))
+                        move(m, "del", id);
+            }
+            else {
+                items.push({ Delete: { TableName: p.table, Key: { [meta.pk]: id }, ...this.versionCondition(meta, p.before) } });
+                for (const m of before)
+                    move(m, "del", id);
+            }
+        }
+        const rowCount = items.length;
+        const markers = [];
+        for (const { marker, put, del, ttl } of moves.values()) {
+            if (put !== undefined) {
+                // a value released and re-taken in the same transaction changes owner
+                const item = { id: marker.key, owner: put, constraint: marker.label };
+                if (this.ctx.ttlAttribute && typeof ttl === "number")
+                    item[this.ctx.ttlAttribute] = ttl + 30 * 86400;
+                items.push({
+                    Put: {
+                        TableName: this.ctx.uniqueTable,
+                        Item: item,
+                        ...(del !== undefined
+                            ? {
+                                ConditionExpression: "attribute_not_exists(#id) OR #o = :o",
+                                ExpressionAttributeNames: { "#id": "id", "#o": "owner" },
+                                ExpressionAttributeValues: { ":o": del },
+                            }
+                            : {
+                                ConditionExpression: "attribute_not_exists(#id)",
+                                ExpressionAttributeNames: { "#id": "id" },
+                            }),
                     },
                 });
             }
             else {
-                items.push({ Delete: { TableName: p.table, Key: { [meta.pk]: p.row[meta.pk] } } });
+                items.push(markerOps(this.ctx, del, [marker], [], undefined).items[0]);
             }
+            markers.push(marker);
+        }
+        if (items.length > this.maxItems) {
+            throw new Error(`[better-auth-dynamodb] This transaction needs ${items.length} writes (rows + unique reservations); DynamoDB allows ${this.maxItems}.`);
         }
         try {
             await this.ctx.doc.send(new TransactWriteCommand({ TransactItems: items }));
         }
         catch (e) {
-            if (isConditionalFailure(e)) {
-                throw new Error("[better-auth-dynamodb] Transaction aborted: a row was created or deleted concurrently.", { cause: e });
+            const reasons = cancellationReasons(e);
+            if (!reasons)
+                throw e;
+            if (reasons.slice(0, rowCount).some((r) => r === "ConditionalCheckFailed")) {
+                throw new Error("[better-auth-dynamodb] Transaction aborted: a row was modified concurrently. Nothing was written.", { cause: e });
             }
-            throw e;
+            await this.base.resolveMarkerConflicts(reasons.slice(rowCount), markers);
+            if (!retry)
+                throw new Error("[better-auth-dynamodb] Transaction aborted (contention)", { cause: e });
+            return this.commit(false);
         }
     }
 }

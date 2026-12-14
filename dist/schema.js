@@ -4,6 +4,12 @@
  */
 import { CreateTableCommand, DescribeTableCommand, UpdateTableCommand, UpdateTimeToLiveCommand, } from "@aws-sdk/client-dynamodb";
 import { getAuthTables } from "better-auth/db";
+/** Logical name of the table holding unique-constraint reservations. */
+export const UNIQUE_MODEL = "uniqueConstraint";
+/** Combinations of fields (per model key) whose values must be unique together. */
+export const DEFAULT_COMPOSITE_UNIQUES = {
+    account: [["providerId", "accountId"]],
+};
 export const DEFAULT_EXTRA_INDEXES = { account: ["accountId"] };
 export const resolveTableName = (model, o) => o.tableName ? o.tableName(model) : `${o.tablePrefix ?? ""}${model}`;
 /** Models whose rows carry an `expiresAt` date and get a TTL attribute. */
@@ -59,6 +65,18 @@ export function getTableDefinitions(authOptions, naming = {}) {
                     AttributeType,
                 })),
                 GlobalSecondaryIndexes: gsis.length ? gsis : undefined,
+            },
+        });
+    }
+    if (naming.uniqueConstraints !== false) {
+        defs.push({
+            model: UNIQUE_MODEL,
+            ttlAttribute: naming.ttlAttribute !== false ? naming.ttlAttribute || "_ttl" : undefined,
+            input: {
+                TableName: resolveTableName(UNIQUE_MODEL, naming),
+                BillingMode: "PAY_PER_REQUEST",
+                KeySchema: [{ AttributeName: "id", KeyType: "HASH" }],
+                AttributeDefinitions: [{ AttributeName: "id", AttributeType: "S" }],
             },
         });
     }

@@ -6,7 +6,8 @@
 - メール＋パスワード、ソーシャルログイン（Google / GitHub など）、2FA（TOTP）、その他プラグインのテーブルにも自動で対応
 - 主要な検索（メールアドレス、セッショントークン、OAuth アカウント、検証トークンなど）は GSI を使い、テーブル全体のスキャンは行わない
 - 使い捨てトークンの消費（`consumeOne`）とカウンタ更新（`incrementOne`）は条件付き書き込みで原子的に実行
-- トランザクションは `TransactWriteItems` で一括コミットし、失敗時は何も書き込まない
+- メールアドレス、セッショントークン、「プロバイダー＋アカウントID」の重複を DynamoDB 側で防ぐ（SQL のユニーク制約と同じ働き）
+- トランザクションは `TransactWriteItems` で一括コミットし、失敗時は何も書き込まない。コミット前に他のリクエストが同じ行を変えていたら、上書きせずに中止する
 - `session` / `verification` には DynamoDB TTL 用の属性を自動で付けるので、期限切れの行は自動で消える
 
 対応バージョン: `better-auth >= 1.7`、AWS SDK v3。
@@ -95,6 +96,9 @@ writeFileSync(
 | account | id | userId-index, accountId-index | – |
 | verification | id | identifier-index | `_ttl` |
 | twoFactor | id | secret-index, userId-index | – |
+| uniqueConstraint | id | – | `_ttl` |
+
+`uniqueConstraint` はユニーク制約用の予約テーブルです（後述）。
 
 GSI は、スキーマで unique / index / 外部キーになっているフィールドに自動で作られます。`account.accountId` の GSI はソーシャルログインでの検索に使うため、標準で追加しています。
 
@@ -118,10 +122,12 @@ dynamodbAdapter({
   ttlAttribute: "_ttl",      // false で TTL 属性を付けない
   extraIndexes: { account: ["accountId"] }, // GSI を追加したいフィールド（モデルごと）
   onScan: true,              // テーブル全体のスキャンが起きたら警告を出す（関数も渡せる）
+  uniqueConstraints: true,   // 重複を防ぐ予約テーブルを使う（false は非推奨）
+  compositeUniques: { account: [["providerId", "accountId"]] }, // 組み合わせで重複を防ぐフィールド
 });
 ```
 
-`createTables` と `generateCloudFormation` には、`tablePrefix` / `tableName` / `usePlural` / `ttlAttribute` / `extraIndexes` に**アダプタと同じ値**を渡してください。
+`createTables` と `generateCloudFormation` には、`tablePrefix` / `tableName` / `usePlural` / `ttlAttribute` / `extraIndexes` / `uniqueConstraints` に**アダプタと同じ値**を渡してください。
 
 ## 仕組みと注意点
 
@@ -143,12 +149,21 @@ dynamodbAdapter({
 **null の扱い。** DynamoDB では GSI のキーを NULL にできないため、null は属性を書かずに表します。
 「null が明示的に入っている」と「一度も値が設定されていない」を区別するために、null のフィールド名を `_nulls` という属性に記録しています。
 
+**重複の防止（ユニーク制約）。** DynamoDB にはユニーク制約がないため、「確認してから作る」だけでは、同時に来たリクエストで同じメールアドレスのユーザーが複数できてしまいます。
+そこで、重複してはいけない値ごとに `uniqueConstraint` テーブルへ予約行を作り、本体の行と同じトランザクションで書きます。予約行が既にあれば書き込みは失敗し、`UniqueConstraintError` になります。
+対象は、スキーマで `unique` になっているフィールド（`user.email`、`session.token`、username プラグインの `username` など）と、`account` の「`providerId` ＋ `accountId`」の組み合わせです。
+メールアドレスの変更や行の削除では、予約も同時に付け替え・解放します。行がアダプタの外（コンソールやスクリプト）で消されて予約だけが残った場合は、次に同じ値で書き込むときに持ち主がいないことを確かめて、自動で回収します。
+同時登録で負けたリクエストは、SQL でユニーク制約に当たったときと同じく、Better Auth からはエラー（HTTP 500）として返ります。
+
 **トランザクション。** トランザクション中の書き込みはメモリ上にためておき、トランザクション内の読み込みにもその内容を反映します。
-最後に `TransactWriteItems` でまとめてコミットします。1回のトランザクションで書けるのは最大100件で、これは DynamoDB 側の制限です。
+最後に `TransactWriteItems` でまとめてコミットします。各行には書き込みのたびに増えるバージョン番号（`_v`）があり、コミット時に「読んだときから変わっていないこと」を条件にします。他のリクエストが先に同じ行を変えていたら、上書きせずにトランザクション全体を中止します。
+1回のトランザクションで書けるのは、行と予約を合わせて最大100件です（DynamoDB 側の制限）。
+
+**料金への影響。** 予約を伴う書き込み（ユーザー作成、ログイン時のセッション作成、メールアドレス変更など）はトランザクションになるため、通常の書き込みより書き込みユニットを2〜3倍使います。ページを開くたびのセッション確認（読み込み）には影響しません。
 
 **対応していないもの。** `advanced.database.generateId: "serial"`（連番の数値 ID）には対応していません。DynamoDB に自動採番の仕組みがないためです。標準の ID か `"uuid"` を使ってください。
 
-**内部で使う属性。** `_ttl` と `_nulls` は内部用で、Better Auth が返す結果には含まれません。
+**内部で使う属性。** `_ttl`、`_nulls`、`_v` は内部用で、Better Auth が返す結果には含まれません。
 
 ## テスト
 
@@ -158,9 +173,10 @@ npm test        # dynalite（DynamoDB 互換のエミュレータ）で全テス
 ```
 
 - `test/adapter.test.ts`: Better Auth 公式のアダプタテストスイート（357件）
+- `test/security.test.ts`: 同じメールアドレスでの同時登録、同じ GitHub アカウントの同時紐付け、メールアドレス変更の重複、予約の解放と自動回収、トランザクション内の重複、コミット前に他のリクエストが行を変えた場合の中止
 - `test/extra.test.ts`: 実際の認証フロー（パスワード登録とログイン、2FA の TOTP、GitHub アカウントの紐付け）、主要な検索でスキャンが起きないこと、並行実行時の原子性、トランザクション、TTL、null の扱い、数 MB にまたがるページング
 
-dynalite は `TransactWriteItems` を実装していないため、テストではこれをエミュレートするシム（`test/shim.ts`）を使っています。
+dynalite は `TransactWriteItems` を実装していないため、テストではこれをエミュレートするシム（`test/shim.ts`）を使っています。シムは全リクエストを1本のロックで直列化し、すべての条件を確認してから書き込むので、DynamoDB と同じ「全部成功か全部失敗」の動きになります。
 本物のトランザクションで確かめたい場合は、DynamoDB Local か AWS 上のテーブルに向けて実行してください。
 
 ```bash

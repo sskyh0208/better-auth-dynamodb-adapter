@@ -22,7 +22,22 @@ export interface TableNamingOptions {
      * Default: { account: ["accountId"] } (used by social sign-in lookups).
      */
     extraIndexes?: Record<string, string[]>;
+    /**
+     * Enforce unique fields (user.email, session.token, ...) and composite
+     * uniques with a reservation table, like a SQL UNIQUE constraint.
+     * Strongly recommended. Default: true
+     */
+    uniqueConstraints?: boolean;
+    /**
+     * Field combinations that must be unique together, per model key.
+     * Default: { account: [["providerId", "accountId"]] }
+     */
+    compositeUniques?: Record<string, string[][]>;
 }
+/** Logical name of the table holding unique-constraint reservations. */
+export declare const UNIQUE_MODEL = "uniqueConstraint";
+/** Combinations of fields (per model key) whose values must be unique together. */
+export declare const DEFAULT_COMPOSITE_UNIQUES: Record<string, string[][]>;
 export declare const DEFAULT_EXTRA_INDEXES: Record<string, string[]>;
 export interface TableDefinition {
     model: string;

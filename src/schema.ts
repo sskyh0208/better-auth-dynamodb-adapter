@@ -31,7 +31,26 @@ export interface TableNamingOptions {
    * Default: { account: ["accountId"] } (used by social sign-in lookups).
    */
   extraIndexes?: Record<string, string[]>;
+  /**
+   * Enforce unique fields (user.email, session.token, ...) and composite
+   * uniques with a reservation table, like a SQL UNIQUE constraint.
+   * Strongly recommended. Default: true
+   */
+  uniqueConstraints?: boolean;
+  /**
+   * Field combinations that must be unique together, per model key.
+   * Default: { account: [["providerId", "accountId"]] }
+   */
+  compositeUniques?: Record<string, string[][]>;
 }
+
+/** Logical name of the table holding unique-constraint reservations. */
+export const UNIQUE_MODEL = "uniqueConstraint";
+
+/** Combinations of fields (per model key) whose values must be unique together. */
+export const DEFAULT_COMPOSITE_UNIQUES: Record<string, string[][]> = {
+  account: [["providerId", "accountId"]],
+};
 
 export const DEFAULT_EXTRA_INDEXES: Record<string, string[]> = { account: ["accountId"] };
 
@@ -95,6 +114,18 @@ export function getTableDefinitions(
           AttributeType,
         })),
         GlobalSecondaryIndexes: gsis.length ? gsis : undefined,
+      },
+    });
+  }
+  if (naming.uniqueConstraints !== false) {
+    defs.push({
+      model: UNIQUE_MODEL,
+      ttlAttribute: naming.ttlAttribute !== false ? naming.ttlAttribute || "_ttl" : undefined,
+      input: {
+        TableName: resolveTableName(UNIQUE_MODEL, naming),
+        BillingMode: "PAY_PER_REQUEST",
+        KeySchema: [{ AttributeName: "id", KeyType: "HASH" }],
+        AttributeDefinitions: [{ AttributeName: "id", AttributeType: "S" }],
       },
     });
   }
