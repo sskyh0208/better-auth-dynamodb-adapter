@@ -54,5 +54,6 @@
   "homepage": "https://github.com/sskyh0208/better-auth-dynamodb-adapter#readme",
   "bugs": {
     "url": "https://github.com/sskyh0208/better-auth-dynamodb-adapter/issues"
-  }
+  },
+  "author": "ysasaki"
 }
